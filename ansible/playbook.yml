@@ -1,0 +1,167 @@
+---
+- name: Configure TrackShare server
+  hosts: trackshare
+  become: true
+  vars:
+    app_dir: /opt/trackshare
+    app_port: 53842
+    project_src: "{{ playbook_dir }}/../../"
+    extra_ssh_public_keys: []
+    swap_size: 2G
+
+  tasks:
+    - name: Install packages
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        name: [docker.io, docker-compose-v2, nginx, fail2ban, rsync]
+        state: present
+
+    # ---------- SSH: key-only, reachable from any device ----------
+    - name: Harden sshd (keys only, no root login)
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/99-hardening.conf
+        mode: "0644"
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          ClientAliveInterval 60
+          ClientAliveCountMax 5
+      notify: Restart ssh
+
+    - name: Authorize extra device keys
+      ansible.posix.authorized_key:
+        user: ubuntu
+        key: "{{ item }}"
+        state: present
+      loop: "{{ extra_ssh_public_keys }}"
+
+    - name: Enable fail2ban
+      ansible.builtin.service:
+        name: fail2ban
+        state: started
+        enabled: true
+
+    # ---------- Swap (Go build safety net) ----------
+    - name: Create swapfile
+      ansible.builtin.command: "fallocate -l {{ swap_size }} /swapfile"
+      args:
+        creates: /swapfile
+
+    - name: Secure and format swapfile
+      ansible.builtin.shell: chmod 600 /swapfile && mkswap /swapfile && touch /swapfile.formatted
+      args:
+        creates: /swapfile.formatted
+
+    - name: Persist swap in fstab
+      ansible.posix.mount:
+        name: none
+        src: /swapfile
+        fstype: swap
+        opts: sw
+        state: present
+
+    - name: Enable swap
+      ansible.builtin.shell: swapon -a
+      changed_when: false
+
+    # ---------- Docker ----------
+    - name: Start Docker
+      ansible.builtin.service: { name: docker, state: started, enabled: true }
+
+    - name: Let ubuntu user run docker
+      ansible.builtin.user: { name: ubuntu, groups: docker, append: true }
+
+    # ---------- App ----------
+    - name: Create app dir
+      ansible.builtin.file: { path: "{{ app_dir }}", state: directory, owner: ubuntu, mode: "0755" }
+
+    - name: Sync project source
+      ansible.posix.synchronize:
+        src: "{{ project_src }}"
+        dest: "{{ app_dir }}/"
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=infra"
+          - "--exclude=trackshare-data"
+          - "--exclude=trackshare-config"
+          - "--exclude=.env"
+
+    - name: Create .env from template (only if missing)
+      ansible.builtin.copy:
+        src: "{{ app_dir }}/.env.dist"
+        dest: "{{ app_dir }}/.env"
+        remote_src: true
+        force: false
+        mode: "0600"
+
+    - name: Compose override (build from source instead of pulling upstream image)
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/docker-compose.aws.yaml"
+        mode: "0644"
+        content: |
+          services:
+            trackshare:
+              build: .
+              image: trackshare:local
+
+    - name: Build and start app
+      ansible.builtin.command: >
+        docker compose -f docker-compose.yaml -f docker-compose.aws.yaml up -d --build
+      args:
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    # ---------- Reverse proxy on :80 ----------
+    - name: Nginx site
+      ansible.builtin.copy:
+        dest: /etc/nginx/sites-available/trackshare
+        mode: "0644"
+        content: |
+          server {
+              listen 80 default_server;
+              listen [::]:80 default_server;
+              server_name _;
+              client_max_body_size 0;
+              proxy_request_buffering off;
+              proxy_read_timeout 3600s;
+              location / {
+                  proxy_pass http://127.0.0.1:{{ app_port }};
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: Reload nginx
+
+    - name: Enable site
+      ansible.builtin.file:
+        src: /etc/nginx/sites-available/trackshare
+        dest: /etc/nginx/sites-enabled/trackshare
+        state: link
+      notify: Reload nginx
+
+    - name: Remove default site
+      ansible.builtin.file: { path: /etc/nginx/sites-enabled/default, state: absent }
+      notify: Reload nginx
+
+    - name: Nginx running
+      ansible.builtin.service: { name: nginx, state: started, enabled: true }
+
+    - name: Wait for app through nginx
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        status_code: [200, 301, 302, 303, 307]
+        follow_redirects: none
+      register: up
+      retries: 20
+      delay: 5
+      until: up.status is defined
+
+  handlers:
+    - name: Restart ssh
+      ansible.builtin.service: { name: ssh, state: restarted }
+    - name: Reload nginx
+      ansible.builtin.service: { name: nginx, state: reloaded }
